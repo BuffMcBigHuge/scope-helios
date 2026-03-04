@@ -5,7 +5,9 @@ description = "Helios Distilled plugin for Daydream Scope — real-time autoregr
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
-    "diffusers>=0.33.0",
+    "diffusers @ git+https://github.com/huggingface/diffusers.git",
+    "ftfy",
+    "regex",
 ]
 
 [project.entry-points.scope]

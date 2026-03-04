@@ -1,11 +1,12 @@
 """Helios Distilled autoregressive video generation pipeline for Daydream Scope.
 
-Uses the HuggingFace diffusers ModularPipeline API to load and run the
-Helios-Distilled model, which generates video autoregressively in 33-frame
-chunks via pyramid multi-scale denoising with multi-term memory patchification.
+Uses the HuggingFace diffusers HeliosPipeline (DiffusionPipeline subclass) to
+load and run the Helios-Distilled model. Components are loaded individually from
+the local models directory to avoid issues with model_index.json referencing
+pipeline classes that may not exist in the installed diffusers version.
 
-The Scope integration calls the diffusers pipeline once per `__call__` invocation,
-generating `num_frames` frames and returning them in THWC [0, 1] format.
+The model generates video autoregressively in 33-frame chunks via pyramid
+multi-scale denoising with multi-term memory patchification.
 """
 
 import gc
@@ -15,6 +16,7 @@ from typing import TYPE_CHECKING
 
 import torch
 
+from scope.core.config import get_model_file_path
 from scope.core.pipelines.interface import Pipeline
 
 from .schema import HeliosConfig
@@ -24,14 +26,20 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+MODEL_DIR_NAME = "Helios-Distilled"
+
 
 class HeliosPipeline(Pipeline):
     """Helios Distilled video generation pipeline.
 
-    Wraps the Helios-Distilled diffusers ModularPipeline for use within
-    Daydream Scope. The model generates video autoregressively — each chunk
-    produces 33 pixel frames (9 latent frames) using pyramid multi-scale
-    denoising with only 2 steps per stage.
+    Wraps the diffusers HeliosPipeline for use within Daydream Scope.
+    The model generates video autoregressively — each chunk produces 33 pixel
+    frames (9 latent frames) using pyramid multi-scale denoising with only
+    2 steps per stage.
+
+    Components are loaded individually from the local models directory
+    (~/.daydream-scope/models/Helios-Distilled/) to avoid dependency on
+    specific model_index.json pipeline class names.
 
     Architecture:
         - Text encoder: UMT5-XXL
@@ -73,22 +81,10 @@ class HeliosPipeline(Pipeline):
             logger.debug(f"HeliosPipeline ignoring unknown kwargs: {list(kwargs.keys())}")
 
         start = time.time()
-        logger.info("Loading Helios Distilled pipeline via diffusers ModularPipeline...")
+        model_path = str(get_model_file_path(MODEL_DIR_NAME))
+        logger.info(f"Loading Helios Distilled from: {model_path}")
 
-        from diffusers import ClassifierFreeGuidance, ModularPipeline
-
-        self._pipe = ModularPipeline.from_pretrained("BestWishYsh/Helios-Distilled")
-        self._pipe.load_components(torch_dtype=self.dtype)
-
-        # Helios-Distilled uses guidance_scale=1.0 (no CFG needed)
-        guider = ClassifierFreeGuidance(guidance_scale=1.0)
-        self._pipe.update_components(guider=guider)
-
-        self._pipe.to(self.device)
-
-        # Optionally offload text encoder to CPU after initial load
-        if self.offload_text_encoder:
-            self._offload_text_encoder()
+        self._pipe = self._load_pipeline(model_path)
 
         logger.info(f"Helios Distilled loaded in {time.time() - start:.2f}s")
         if torch.cuda.is_available():
@@ -97,16 +93,68 @@ class HeliosPipeline(Pipeline):
 
         self._cached_prompt_text: str | None = None
 
-    def _offload_text_encoder(self) -> None:
+    def _load_pipeline(self, model_path: str):
+        """Load the Helios diffusers pipeline with explicit component loading.
+
+        Loads transformer, VAE, and scheduler individually from subfolder paths,
+        then assembles them into a HeliosPipeline. This avoids relying on
+        model_index.json which may reference classes not in the installed
+        diffusers version.
+        """
+        from diffusers import HeliosPipeline as DiffusersHeliosPipeline
+        from diffusers.models import AutoencoderKLWan, HeliosTransformer3DModel
+        from diffusers.schedulers import HeliosDMDScheduler
+
+        logger.info("  Loading transformer...")
+        transformer = HeliosTransformer3DModel.from_pretrained(
+            model_path,
+            subfolder="transformer",
+            torch_dtype=self.dtype,
+        )
+
+        logger.info("  Loading VAE...")
+        vae = AutoencoderKLWan.from_pretrained(
+            model_path,
+            subfolder="vae",
+            torch_dtype=torch.float32,
+        )
+
+        logger.info("  Loading scheduler...")
+        scheduler = HeliosDMDScheduler.from_pretrained(
+            model_path,
+            subfolder="scheduler",
+        )
+
+        logger.info("  Assembling pipeline...")
+        pipe = DiffusersHeliosPipeline.from_pretrained(
+            model_path,
+            transformer=transformer,
+            vae=vae,
+            scheduler=scheduler,
+            torch_dtype=self.dtype,
+        )
+
+        pipe.to(self.device)
+
+        if self.offload_text_encoder:
+            self._offload_text_encoder_from_pipe(pipe)
+
+        return pipe
+
+    def _offload_text_encoder_from_pipe(self, pipe) -> None:
         """Move text encoder to CPU to free VRAM."""
         try:
-            if hasattr(self._pipe, "text_encoder") and self._pipe.text_encoder is not None:
-                self._pipe.text_encoder.to("cpu")
+            if hasattr(pipe, "text_encoder") and pipe.text_encoder is not None:
+                pipe.text_encoder.to("cpu")
                 gc.collect()
                 torch.cuda.empty_cache()
                 logger.info("Text encoder offloaded to CPU")
         except Exception as e:
             logger.warning(f"Failed to offload text encoder: {e}")
+
+    def _offload_text_encoder(self) -> None:
+        """Move text encoder to CPU to free VRAM."""
+        self._offload_text_encoder_from_pipe(self._pipe)
 
     def _ensure_text_encoder_on_device(self) -> None:
         """Move text encoder back to GPU if it was offloaded."""
@@ -151,7 +199,6 @@ class HeliosPipeline(Pipeline):
 
         prompt_text = prompts[0]["text"] if prompts else "a beautiful landscape"
 
-        # Ensure text encoder is available for encoding
         prompt_changed = prompt_text != self._cached_prompt_text
         if prompt_changed:
             self._ensure_text_encoder_on_device()
@@ -165,15 +212,17 @@ class HeliosPipeline(Pipeline):
 
         gen_start = time.time()
 
+        # Helios-Distilled: guidance_scale=1.0 (no CFG), stage2 enabled, DMD scheduler
         output = self._pipe(
             prompt=prompt_text,
             height=height,
             width=width,
             num_frames=num_frames,
+            guidance_scale=1.0,
+            is_enable_stage2=True,
             pyramid_num_inference_steps_list=steps_list,
             is_amplify_first_chunk=amplify_first_chunk,
             generator=torch.Generator(self.device).manual_seed(seed),
-            output="videos",
         )
 
         gen_time = time.time() - gen_start
@@ -181,45 +230,53 @@ class HeliosPipeline(Pipeline):
 
         self._cached_prompt_text = prompt_text
 
-        # Offload text encoder after generation to free VRAM
         if prompt_changed and self.offload_text_encoder:
             self._offload_text_encoder()
 
-        # output is a list of video tensors; take the first
-        video = output[0]
+        # HeliosPipeline returns HeliosPipelineOutput with .frames attribute
+        # .frames[0] is a list of PIL images or numpy arrays
+        video = output.frames[0]
 
-        # Convert to the format Scope expects: [T, H, W, C] float32 in [0, 1]
-        if isinstance(video, list):
-            video = torch.stack([
-                frame if isinstance(frame, torch.Tensor) else torch.tensor(frame)
-                for frame in video
-            ])
-
-        if not isinstance(video, torch.Tensor):
-            import numpy as np
-            video = torch.from_numpy(np.array(video))
-
-        # Handle various output shapes from diffusers
-        if video.ndim == 4:
-            # Could be THWC or TCHW
-            if video.shape[-1] in (1, 3, 4):
-                pass  # Already THWC
-            elif video.shape[1] in (1, 3, 4):
-                video = video.permute(0, 2, 3, 1)  # TCHW -> THWC
-        elif video.ndim == 5:
-            # BTCHW or BTHWC — drop batch dim
-            video = video.squeeze(0)
-            if video.shape[1] in (1, 3, 4) and video.shape[-1] not in (1, 3, 4):
-                video = video.permute(0, 2, 3, 1)  # TCHW -> THWC
-
-        video = video.float()
-
-        # Normalize to [0, 1] if needed
-        if video.max() > 1.5:
-            video = video / 255.0
-
-        video = video.clamp(0.0, 1.0)
+        video = self._convert_output_to_thwc(video)
 
         logger.info(f"Output video shape: {video.shape}")
 
         return {"video": video}
+
+    def _convert_output_to_thwc(self, video) -> torch.Tensor:
+        """Convert diffusers pipeline output to [T, H, W, C] float32 in [0, 1]."""
+        import numpy as np
+
+        if isinstance(video, list):
+            # List of PIL images or numpy arrays
+            frames = []
+            for frame in video:
+                if hasattr(frame, "convert"):
+                    frame = np.array(frame.convert("RGB"))
+                if isinstance(frame, np.ndarray):
+                    frame = torch.from_numpy(frame)
+                frames.append(frame)
+            video = torch.stack(frames)
+        elif isinstance(video, np.ndarray):
+            video = torch.from_numpy(video)
+
+        if not isinstance(video, torch.Tensor):
+            video = torch.tensor(video)
+
+        # Handle various output shapes
+        if video.ndim == 4:
+            if video.shape[-1] in (1, 3, 4):
+                pass  # Already THWC
+            elif video.shape[1] in (1, 3, 4):
+                video = video.permute(0, 2, 3, 1)
+        elif video.ndim == 5:
+            video = video.squeeze(0)
+            if video.shape[1] in (1, 3, 4) and video.shape[-1] not in (1, 3, 4):
+                video = video.permute(0, 2, 3, 1)
+
+        video = video.float()
+
+        if video.max() > 1.5:
+            video = video / 255.0
+
+        return video.clamp(0.0, 1.0)
