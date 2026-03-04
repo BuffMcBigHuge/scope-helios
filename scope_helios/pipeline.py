@@ -1,9 +1,9 @@
 """Helios Distilled autoregressive video generation pipeline for Daydream Scope.
 
-Uses the HuggingFace diffusers HeliosPipeline (DiffusionPipeline subclass) to
-load and run the Helios-Distilled model. Components are loaded individually from
-the local models directory to avoid issues with model_index.json referencing
-pipeline classes that may not exist in the installed diffusers version.
+Uses the HuggingFace diffusers HeliosPyramidPipeline to load and run the
+Helios-Distilled model. Components (transformer, VAE, scheduler) are loaded
+individually from the local models directory to avoid issues with
+model_index.json auto-detection.
 
 The model generates video autoregressively in 33-frame chunks via pyramid
 multi-scale denoising with multi-term memory patchification.
@@ -32,21 +32,16 @@ MODEL_DIR_NAME = "Helios-Distilled"
 class HeliosPipeline(Pipeline):
     """Helios Distilled video generation pipeline.
 
-    Wraps the diffusers HeliosPipeline for use within Daydream Scope.
+    Wraps the diffusers HeliosPyramidPipeline for use within Daydream Scope.
     The model generates video autoregressively — each chunk produces 33 pixel
     frames (9 latent frames) using pyramid multi-scale denoising with only
     2 steps per stage.
 
-    Components are loaded individually from the local models directory
-    (~/.daydream-scope/models/Helios-Distilled/) to avoid dependency on
-    specific model_index.json pipeline class names.
+    Diffusers provides two Helios pipeline classes:
+        - HeliosPipeline: stage1 only, for Helios-Base
+        - HeliosPyramidPipeline: pyramid multi-scale, for Helios-Mid/Distilled
 
-    Architecture:
-        - Text encoder: UMT5-XXL
-        - VAE: AutoencoderKLWan (temporal scale 4, spatial scale 8)
-        - Transformer: HeliosTransformer3DModel (14B params, 40 layers)
-        - Scheduler: HeliosDMDScheduler (distribution matching distillation)
-        - Multi-term memory: long (4x compressed), mid (2x), short (1x)
+    This plugin uses HeliosPyramidPipeline with HeliosDMDScheduler.
     """
 
     @classmethod
@@ -97,11 +92,14 @@ class HeliosPipeline(Pipeline):
         """Load the Helios diffusers pipeline with explicit component loading.
 
         Loads transformer, VAE, and scheduler individually from subfolder paths,
-        then assembles them into a HeliosPipeline. This avoids relying on
-        model_index.json which may reference classes not in the installed
-        diffusers version.
+        then assembles them into a HeliosPyramidPipeline. This avoids relying on
+        model_index.json auto-detection which can fail if the installed diffusers
+        version doesn't register the class name properly.
+
+        Helios-Distilled uses HeliosPyramidPipeline (pyramid multi-scale
+        denoising) — NOT HeliosPipeline (stage1 only, for the Base model).
         """
-        from diffusers import HeliosPipeline as DiffusersHeliosPipeline
+        from diffusers import HeliosPyramidPipeline as DiffusersHeliosPyramidPipeline
         from diffusers.models import AutoencoderKLWan, HeliosTransformer3DModel
         from diffusers.schedulers import HeliosDMDScheduler
 
@@ -125,8 +123,8 @@ class HeliosPipeline(Pipeline):
             subfolder="scheduler",
         )
 
-        logger.info("  Assembling pipeline...")
-        pipe = DiffusersHeliosPipeline.from_pretrained(
+        logger.info("  Assembling HeliosPyramidPipeline...")
+        pipe = DiffusersHeliosPyramidPipeline.from_pretrained(
             model_path,
             transformer=transformer,
             vae=vae,
@@ -212,14 +210,13 @@ class HeliosPipeline(Pipeline):
 
         gen_start = time.time()
 
-        # Helios-Distilled: guidance_scale=1.0 (no CFG), stage2 enabled, DMD scheduler
+        # HeliosPyramidPipeline: always pyramid/stage2, guidance_scale=1.0 for distilled
         output = self._pipe(
             prompt=prompt_text,
             height=height,
             width=width,
             num_frames=num_frames,
             guidance_scale=1.0,
-            is_enable_stage2=True,
             pyramid_num_inference_steps_list=steps_list,
             is_amplify_first_chunk=amplify_first_chunk,
             generator=torch.Generator(self.device).manual_seed(seed),
