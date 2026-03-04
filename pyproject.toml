@@ -1,0 +1,24 @@
+[project]
+name = "scope-helios"
+version = "0.1.0"
+description = "Helios Distilled plugin for Daydream Scope — real-time autoregressive video generation"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "diffusers>=0.33.0",
+]
+
+[project.entry-points.scope]
+scope-helios = "scope_helios"
+
+[dependency-groups]
+dev = [
+    "daydream-scope",
+]
+
+[tool.uv]
+override-dependencies = [
+]
+
+[tool.uv.sources]
+daydream-scope = { git = "https://github.com/daydreamlive/scope" }
